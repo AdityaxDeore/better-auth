@@ -2526,9 +2526,10 @@ describe("secondary storage - reserved metadata key isolation", () => {
 
 	it.each([
 		["string", "2025-01-02T03:04:05Z"],
+		["parsed", "2025-01-02T03:04:05Z"],
 		["parsed", "2025-01-02T03:04:05.000Z"],
 	])(
-		"revokes sessions for an ISO timestamp user ID in %s storage",
+		"revokes sessions in %s storage for the literal user ID %s",
 		async (format, userId) => {
 			const secondaryStorage =
 				format === "string"
@@ -2545,7 +2546,10 @@ describe("secondary storage - reserved metadata key isolation", () => {
 			});
 			const { internalAdapter } = await auth.$context;
 			const { token } = await internalAdapter.createSession(userId);
-			expect(await internalAdapter.findSession(token)).not.toBeNull();
+			expect(await internalAdapter.findSession(token)).toMatchObject({
+				session: { userId },
+				user: { id: userId },
+			});
 
 			await internalAdapter.deleteUserSessions(userId);
 
@@ -2554,25 +2558,61 @@ describe("secondary storage - reserved metadata key isolation", () => {
 		},
 	);
 
-	it("keeps another user's session listed in a stale index", async () => {
-		const store = new Map<string, string>();
-		const { auth, signInWithTestUser } = await getTestInstance({
-			secondaryStorage: createStringSecondaryStorage(store),
+	it("keeps another user's session when a stale index names the same instant", async () => {
+		const userId = "2025-01-02T03:04:05Z";
+		const otherId = "2025-01-02T03:04:05.000Z";
+		const store = new Map<string, unknown>();
+		const { auth } = await getTestInstance({
+			secondaryStorage: createParsedSecondaryStorage(store),
+			advanced: {
+				database: {
+					generateId: ({ model }) =>
+						model === "user" ? userId : crypto.randomUUID(),
+				},
+			},
 		});
-		const { user, headers } = await signInWithTestUser();
-		const { session } = (await auth.api.getSession({ headers }))!;
-		const { internalAdapter } = await auth.$context;
+		const { adapter, internalAdapter } = await auth.$context;
+		const { token } = await runWithTransaction(adapter, () =>
+			internalAdapter.createSession(userId),
+		);
+		await internalAdapter.updateSession(token, { userAgent: "updated" });
+		expect(store.has(`active-sessions-${userId}`)).toBe(true);
 		store.set(
-			"active-sessions-former-user",
-			store.get(`active-sessions-${user.id}`)!,
+			`active-sessions-${otherId}`,
+			store.get(`active-sessions-${userId}`),
 		);
 
-		await internalAdapter.deleteUserSessions("former-user");
+		await internalAdapter.deleteUserSessions(otherId);
 
-		expect(store.has("active-sessions-former-user")).toBe(false);
-		expect((await internalAdapter.findSession(session.token))?.user.id).toBe(
-			user.id,
+		expect(store.has(`active-sessions-${otherId}`)).toBe(false);
+		expect(await internalAdapter.findSession(token)).toMatchObject({
+			session: { userId, userAgent: "updated" },
+		});
+		await internalAdapter.deleteSession(token);
+		expect(store.get(`active-sessions-${userId}`) ?? []).not.toContainEqual(
+			expect.objectContaining({ token }),
 		);
+	});
+
+	it("does not infer an owner when a legacy store has discarded the literal ID", async () => {
+		const store = new Map<string, unknown>();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createParsedSecondaryStorage(store),
+		});
+		const { headers } = await signInWithTestUser();
+		const { session, user } = (await auth.api.getSession({ headers }))!;
+		const id = new Date("2025-01-02T03:04:05Z");
+		const { internalAdapter } = await auth.$context;
+		const legacy = {
+			session: { ...session, userId: id },
+			user: { ...user, id },
+		};
+		store.set(session.token, JSON.stringify(legacy));
+		expect(await internalAdapter.findSession(session.token)).toMatchObject({
+			session: { userId: id.toISOString() },
+		});
+		store.set(session.token, legacy);
+		expect(await internalAdapter.findSession(session.token)).toBeNull();
 	});
 
 	it("preserves a replacement written while recording revocation", async () => {

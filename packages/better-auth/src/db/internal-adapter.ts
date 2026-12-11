@@ -85,6 +85,47 @@ type CachedSession = {
 	revocation?: RevocationGeneration | null;
 };
 
+function serializeCachedSession(cached: CachedSession) {
+	const { userId } = cached.session;
+	// Some stores revive ISO strings before returning the record. The index
+	// key preserves the exact spelling even for IDs denoting the same instant.
+	if (typeof userId === "string" && /^\d{4}-\d{2}-\d{2}T/.test(userId)) {
+		return JSON.stringify({
+			...cached,
+			sessionIndexKey: `active-sessions-${userId}`,
+		});
+	}
+	return JSON.stringify(cached);
+}
+
+function parseCachedSession(raw: unknown) {
+	const cached = safeJSONParse<CachedSession>(raw);
+	if (!cached?.session) return null;
+	const id: unknown = cached.session.userId;
+	if (!(id instanceof Date)) return cached;
+
+	// Legacy JSON still carries the literal ID. A Date alone cannot identify
+	// the owner, since multiple distinct strings can represent that instant.
+	const stored = (
+		typeof raw === "string" ? JSON.parse(raw) : raw
+	) as CachedSession & {
+		sessionIndexKey?: string;
+	};
+	let userId = stored.session.userId;
+	if (typeof userId !== "string") {
+		const key = stored.sessionIndexKey;
+		if (typeof key !== "string" || !key.startsWith("active-sessions-"))
+			return null;
+		userId = key.slice("active-sessions-".length);
+	}
+	if (Date.parse(userId) !== id.getTime()) return null;
+	cached.session.userId = userId;
+	const owner: unknown = cached.user?.id;
+	if (cached.user && owner instanceof Date && owner.getTime() === id.getTime())
+		cached.user.id = userId;
+	return cached;
+}
+
 type RevocationGeneration = { epoch: string; seq: number };
 type StoredRevocationGeneration = RevocationGeneration & { expiresAt: number };
 
@@ -241,10 +282,7 @@ export const createInternalAdapter = (
 	}
 
 	async function readCachedSession(key: string) {
-		const cached = safeJSONParse<CachedSession>(
-			await secondaryStorage?.get(key),
-		);
-		return cached?.session ? cached : null;
+		return parseCachedSession(await secondaryStorage?.get(key));
 	}
 
 	async function getCachedSession(token: string) {
@@ -262,7 +300,11 @@ export const createInternalAdapter = (
 		const ttl = getSessionTTLSeconds(expiresAt, now);
 		if (!ttl) return false;
 
-		await secondaryStorage.set(session.token, JSON.stringify(cached), ttl);
+		await secondaryStorage.set(
+			session.token,
+			serializeCachedSession(cached),
+			ttl,
+		);
 		if (index) {
 			const references = await getActiveSessionReferences(session.userId);
 			await setActiveSessionReferences(
@@ -489,19 +531,10 @@ export const createInternalAdapter = (
 	}
 
 	async function getCachedSessionForDeletion(token: string) {
-		// Keep IDs literal. safeJSONParse revives ISO-shaped IDs as dates.
-		const raw = await secondaryStorage?.get(token);
-		let cached: unknown = raw;
-		if (typeof raw === "string") {
-			try {
-				cached = JSON.parse(raw);
-			} catch {
-				return null;
-			}
-		}
-		const session = (cached as CachedSession | null)?.session;
+		const session = (await getCachedSession(token))?.session;
 		if (
 			session?.token !== token ||
+			typeof session.userId !== "string" ||
 			!(
 				typeof session.expiresAt === "string" ||
 				typeof session.expiresAt === "number" ||
@@ -510,10 +543,8 @@ export const createInternalAdapter = (
 		)
 			return null;
 		const expiresAt = new Date(session.expiresAt).getTime();
-		const id: unknown = session.userId;
-		const userId = id instanceof Date ? id.toJSON() : id;
-		if (typeof userId !== "string" || !Number.isFinite(expiresAt)) return null;
-		return { userId, expiresAt };
+		if (!Number.isFinite(expiresAt)) return null;
+		return { userId: session.userId, expiresAt };
 	}
 
 	async function deleteCachedSessions(tokens: string[]) {
@@ -862,7 +893,7 @@ export const createInternalAdapter = (
 					const data = await secondaryStorage.get(token);
 					if (!data) continue;
 
-					const cached = safeJSONParse<CachedSession>(data);
+					const cached = parseCachedSession(data);
 					if (
 						!cached?.session ||
 						!getSessionTTLSeconds(new Date(cached.session.expiresAt), now) ||
@@ -1125,7 +1156,7 @@ export const createInternalAdapter = (
 								if (stage) {
 									await secondaryStorage.set(
 										stageKey,
-										JSON.stringify({ session, user }),
+										serializeCachedSession({ session, user }),
 										ttl,
 									);
 								}
@@ -1157,7 +1188,7 @@ export const createInternalAdapter = (
 					return null;
 				}
 				if (sessionStringified) {
-					const s = safeJSONParse<CachedSession>(sessionStringified);
+					const s = parseCachedSession(sessionStringified);
 					if (s?.session?.token !== token) return null;
 					const expiresAt = new Date(s.session.expiresAt);
 					const active = getSessionTTLSeconds(expiresAt) > 0;
@@ -1254,7 +1285,7 @@ export const createInternalAdapter = (
 						}
 						continue;
 					}
-					const cached = safeJSONParse<CachedSession>(raw);
+					const cached = parseCachedSession(raw);
 					if (cached?.session?.token !== token) continue;
 					const expiresAt = new Date(cached.session.expiresAt);
 					const active = getSessionTTLSeconds(expiresAt) > 0;
